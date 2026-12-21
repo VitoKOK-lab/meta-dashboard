@@ -510,6 +510,31 @@ def get_recent(videos_dict, days=HTML_EMBED_DAYS):
     return result
 
 # ── API ───────────────────────────────────────────────────────────────────────
+def token_invalid_exit(msg=''):
+    """Token 失效（code 190）：直接中止，避免用空資料覆蓋或誤標 no_insights。"""
+    print('\n' + '!' * 50)
+    print('  META_TOKEN 已失效（code 190），請重新產生 token')
+    print('  並更新 GitHub → Settings → Secrets → META_TOKEN')
+    if msg:
+        print('  Meta 訊息: {}'.format(msg[:200]))
+    print('!' * 50)
+    sys.exit(1)
+
+def check_token():
+    """開跑前先驗 token，失效就立刻停，不動任何資料。"""
+    try:
+        resp = requests.get('{}/me'.format(API_BASE),
+                            params={'access_token': TOKEN, 'fields': 'id'}, timeout=30)
+        data = resp.json()
+    except Exception as e:
+        print('  [token 檢查] 連線失敗，略過檢查: {}'.format(str(e)[:80]))
+        return
+    err = data.get('error') if isinstance(data, dict) else None
+    if err:
+        if err.get('code') == 190:
+            token_invalid_exit(err.get('message', ''))
+        print('  [token 檢查] 警告 code={} msg={}'.format(err.get('code'), str(err.get('message'))[:120]))
+
 def api_get(path, params=None):
     if params is None:
         params = {}
@@ -538,9 +563,21 @@ def batch_api(req_list):
             print('  [API TIMEOUT] batch i={} err={}'.format(i, str(e)[:80]))
             results.extend([None] * len(chunk))
             continue
-        for item in batch_result:
+        # token 失效或整批被拒時，Meta 回的是 {"error": {...}} 而不是 list
+        if not isinstance(batch_result, list):
+            err = (batch_result or {}).get('error', {}) if isinstance(batch_result, dict) else {}
+            if err.get('code') == 190:
+                token_invalid_exit(err.get('message', ''))
+            print('  [API BATCH ERR] code={} msg={}'.format(
+                err.get('code'), str(err.get('message', batch_result))[:120]))
+            results.extend([None] * len(chunk))
+            continue
+        # 回傳筆數不足時補 None，確保 results 與 req_list 一一對應
+        if len(batch_result) < len(chunk):
+            batch_result = list(batch_result) + [None] * (len(chunk) - len(batch_result))
+        for item in batch_result[:len(chunk)]:
             try:
-                if item.get('code') == 200:
+                if item and item.get('code') == 200:
                     results.append(json.loads(item['body']))
                 else:
                     # 印出錯誤碼和訊息，方便診斷
@@ -897,7 +934,8 @@ def fetch_insights_for(stale_list):
         # 永遠回 #100，由呼叫端以 insights_fail 計數標記 no_insights 停止重試
         raw = batch_api(['{}/video_insights'.format(vid) for vid in fb_ids])
         for i, vid in enumerate(fb_ids):
-            results[vid] = parse_fb_insights(raw[i]) if raw[i] else {}
+            item = raw[i] if i < len(raw) else None
+            results[vid] = parse_fb_insights(item) if item else {}
     if ig_ids:
         print('  [IG] 更新 insights ({} 支)...'.format(len(ig_ids)))
         time.sleep(1.5)
@@ -910,7 +948,8 @@ def fetch_insights_for(stale_list):
             for vid in ig_ids
         ])
         for i, vid in enumerate(ig_ids):
-            results[vid] = parse_ig_insights(raw[i]) if raw[i] else {}
+            item = raw[i] if i < len(raw) else None
+            results[vid] = parse_ig_insights(item) if item else {}
     return results
 
 # ── HTML 生成 ─────────────────────────────────────────────────────────────────
@@ -1077,6 +1116,8 @@ def main():
     force_history = '--history' in sys.argv  # 每月 1/20 日：拉 1 年內所有歷史影片
     force_backfill = '--backfill' in sys.argv  # 一次性補齊粉絲90天歷史
     html_only     = '--html-only' in sys.argv  # 只重建 HTML，不打 API
+    if not html_only:
+        check_token()
 
     if html_only:
         print('=' * 50)
